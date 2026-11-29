@@ -35,6 +35,7 @@ namespace SortingApp.Forms
     private RadioButton rbAscending, rbDescending;
     private TextBox txtBogoLimit;
     private TextBox txtGeneralLimit;
+    private TextBox txtManualInput;
     private CheckBox chkDetailedVisualization;
     private CheckBox chkIntegerOnly;
     private CheckBox chkAnimate;
@@ -137,6 +138,47 @@ namespace SortingApp.Forms
 
       // Вкладка «Входные данные»
       var tabInput = new TabPage("Входные данные");
+
+      // Панель ручного ввода: строка чисел + кнопка загрузки в таблицу.
+      var manualPanel = new Panel
+      {
+        Dock = DockStyle.Top,
+        Height = 58,
+        Padding = new Padding(5, 3, 5, 3)
+      };
+
+      var lblManual = new Label
+      {
+        Text = "Ручной ввод (числа через запятую/пробел):",
+        Left = 5,
+        Top = 3,
+        Width = 380,
+        Height = 16
+      };
+
+      txtManualInput = new TextBox
+      {
+        Left = 5,
+        Top = 21,
+        Width = 250,
+        Height = 23
+      };
+      txtManualInput.KeyPress += ManualInput_KeyPress;
+
+      var btnManual = new Button
+      {
+        Text = "Загрузить",
+        Left = 265,
+        Top = 20,
+        Width = 100,
+        Height = 25
+      };
+      btnManual.Click += LoadManualInput;
+
+      manualPanel.Controls.Add(lblManual);
+      manualPanel.Controls.Add(txtManualInput);
+      manualPanel.Controls.Add(btnManual);
+
       dataGridViewInput = new DataGridView
       {
         Dock = DockStyle.Fill,
@@ -149,7 +191,10 @@ namespace SortingApp.Forms
       dataGridViewInput.EditingControlShowing += DataGridViewInput_EditingControlShowing;
       dataGridViewInput.CellValueChanged += DataGridViewInput_CellValueChanged;
       dataGridViewInput.RowsRemoved += DataGridViewInput_RowsRemoved;
+
+      // Сначала grid (Fill), затем панель (Top) — иначе панель перекроет таблицу.
       tabInput.Controls.Add(dataGridViewInput);
+      tabInput.Controls.Add(manualPanel);
       tabControl.TabPages.Add(tabInput);
 
       // Вкладка «Отсортированные массивы» — внутри неё будет свой TabControl
@@ -590,6 +635,98 @@ namespace SortingApp.Forms
     {
       MessageBox.Show(message, "Ошибка ввода",
           MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    // ================== Ручной ввод строки чисел ==================
+    private void ManualInput_KeyPress(object sender, KeyPressEventArgs e)
+    {
+      char c = e.KeyChar;
+
+      // Никаких букв: только цифры, разделители и знак числа.
+      bool allowed = char.IsControl(c) || char.IsDigit(c) ||
+                     c == ' ' || c == '\t' || c == ',' || c == '.' ||
+                     c == ';' || c == '-' || c == '+';
+
+      e.Handled = !allowed;
+    }
+
+    private void LoadManualInput(object sender, EventArgs e)
+    {
+      string error;
+      List<double> data = ParseManualInput(txtManualInput.Text, out error);
+
+      if (error != null)
+      {
+        ShowInputError(error);
+        return;
+      }
+
+      if (chkIntegerOnly.Checked)
+        data = data.Select(v => Math.Round(v)).ToList();
+
+      currentData = data;
+      LoadDataToGrid(currentData);
+      txtManualInput.Clear();
+      statusLabel.Text = $"Введено вручную: {currentData.Count} элементов";
+    }
+
+    /// <summary>
+    /// Разделители: пробел, запятая, точка с запятой, перенос строки.
+    /// Одна запятая внутри токена — десятичный разделитель (1,5),
+    /// несколько запятых — разделитель чисел (1,2,3).
+    /// </summary>
+    private static List<double> ParseManualInput(string input, out string error)
+    {
+      error = null;
+      var result = new List<double>();
+
+      if (string.IsNullOrWhiteSpace(input))
+      {
+        error = "Введите хотя бы одно число.";
+        return result;
+      }
+
+      // Сначала делим по пробелам/точке с запятой. Затем внутри токена:
+      // одна запятая = десятичный разделитель, несколько = разделитель чисел.
+      string[] tokens = input.Split(
+          new[] { ' ', '\t', '\r', '\n', ';' },
+          StringSplitOptions.RemoveEmptyEntries);
+
+      foreach (string token in tokens)
+      {
+        int commas = token.Count(c => c == ',');
+
+        if (commas > 1)
+        {
+          foreach (string part in token.Split(new[] { ',' },
+              StringSplitOptions.RemoveEmptyEntries))
+          {
+            double value;
+            if (!ValidationService.TryParseDouble(part, out value))
+            {
+              error = $"Некорректное значение: '{part}'. Разрешены только числа.";
+              return new List<double>();
+            }
+            result.Add(value);
+          }
+          continue;
+        }
+
+        string normalized = token.Replace(',', '.');
+        double number;
+        if (!ValidationService.TryParseDouble(normalized, out number))
+        {
+          error = $"Некорректное значение: '{token}'. Разрешены только числа.";
+          return new List<double>();
+        }
+
+        result.Add(number);
+      }
+
+      if (result.Count == 0)
+        error = "Введите хотя бы одно число.";
+
+      return result;
     }
 
     // ================== Меню: генерация ==================
