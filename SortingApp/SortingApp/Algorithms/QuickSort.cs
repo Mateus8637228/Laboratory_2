@@ -7,65 +7,115 @@ namespace SortingApp.Algorithms
   {
     public string Name => "Быстрая";
 
-    private Action<List<double>, int> _onIteration;
-    private int _passes;
-    private bool _ascending;
-    private int _maxIterations;
-
+    /// <summary>
+    /// Итеративная быстрая сортировка: нет рекурсии (не бывает StackOverflow
+    /// на уже отсортированных данных), опорный элемент выбирается медианой
+    /// трёх, лимит итераций действительно соблюдается.
+    /// </summary>
     public Tuple<List<double>, int> Sort(
         List<double> data,
         bool ascending,
         Action<List<double>, int> onIteration = null,
         int maxIterations = 0)
     {
+      if (data == null) throw new ArgumentNullException(nameof(data));
+
       var arr = new List<double>(data);
-      _onIteration = onIteration;
-      _passes = 0;
-      _ascending = ascending;
-      _maxIterations = maxIterations;
+      int iterations = 0;
 
-      QuickSortRecursive(arr, 0, arr.Count - 1);
+      onIteration?.Invoke(new List<double>(arr), 0);
 
-      return Tuple.Create(arr, _passes);
-    }
+      if (arr.Count < 2)
+        return Tuple.Create(arr, iterations);
 
-    private void QuickSortRecursive(List<double> arr, int low, int high)
-    {
-      if (low < high)
+      // Явно храним границы в стеке. Сначала помещаем бо́льшую половину,
+      // чтобы в стеке одновременно было не больше O(log n) Interval-ов.
+      var stack = new Stack<Tuple<int, int>>();
+      stack.Push(Tuple.Create(0, arr.Count - 1));
+
+      while (stack.Count > 0)
       {
-        int pi = Partition(arr, low, high);
-        QuickSortRecursive(arr, low, pi - 1);
-        QuickSortRecursive(arr, pi + 1, high);
-      }
-    }
+        if (maxIterations > 0 && iterations >= maxIterations)
+          break;
 
-    private int Partition(List<double> arr, int low, int high)
-    {
-      double pivot = arr[high];
-      int i = low - 1;
+        var range = stack.Pop();
+        int low = range.Item1;
+        int high = range.Item2;
 
-      for (int j = low; j < high; j++)
-      {
-        bool needSwap = _ascending ? arr[j] < pivot : arr[j] > pivot;
+        if (low >= high) continue;
 
-        if (needSwap)
+        int mid = low + (high - low) / 2;
+
+        // Медиана трёх: low <= mid <= high (для asc) защищает от худшего случая.
+        if (Compare(arr[low], arr[mid], ascending) > 0) Swap(arr, low, mid);
+        if (Compare(arr[mid], arr[high], ascending) > 0) Swap(arr, mid, high);
+        if (Compare(arr[low], arr[mid], ascending) > 0) Swap(arr, low, mid);
+
+        double pivot = arr[mid];
+        Swap(arr, mid, high);
+
+        int i = low;
+        int j = high - 1;
+
+        while (i <= j)
         {
-          i++;
-          double tmp = arr[i];
-          arr[i] = arr[j];
-          arr[j] = tmp;
+          while (i <= high && Compare(arr[i], pivot, ascending) < 0) i++;
+          while (j >= low && Compare(arr[j], pivot, ascending) > 0) j--;
+
+          if (i <= j)
+          {
+            Swap(arr, i, j);
+            i++;
+            j--;
+          }
+        }
+
+        // i — окончательная позиция опорного элемента.
+        Swap(arr, i, high);
+
+        iterations++;
+        onIteration?.Invoke(new List<double>(arr), iterations);
+
+        int leftLow = low;
+        int leftHigh = i - 1;
+        int rightLow = i + 1;
+        int rightHigh = high;
+
+        int leftSize = leftHigh - leftLow;
+        int rightSize = rightHigh - rightLow;
+
+        // В стеке LIFO: последний добавленный диапазон обрабатывается первым.
+        if (leftSize > rightSize)
+        {
+          if (leftLow < leftHigh) stack.Push(Tuple.Create(leftLow, leftHigh));
+          if (rightLow < rightHigh) stack.Push(Tuple.Create(rightLow, rightHigh));
+        }
+        else
+        {
+          if (rightLow < rightHigh) stack.Push(Tuple.Create(rightLow, rightHigh));
+          if (leftLow < leftHigh) stack.Push(Tuple.Create(leftLow, leftHigh));
         }
       }
 
-      double tmp2 = arr[i + 1];
-      arr[i + 1] = arr[high];
-      arr[high] = tmp2;
+      return Tuple.Create(arr, iterations);
+    }
 
-      // Один вызов Partition = одна "итерация"
-      _passes++;
-      _onIteration?.Invoke(new List<double>(arr), _passes);
+    /// <summary>
+    /// -1: a должно стоять раньше b; 1: позже; 0: равны.
+    /// </summary>
+    private static int Compare(double a, double b, bool ascending)
+    {
+      if (a < b) return ascending ? -1 : 1;
+      if (a > b) return ascending ? 1 : -1;
+      return 0;
+    }
 
-      return i + 1;
+    private static void Swap(List<double> arr, int i, int j)
+    {
+      if (i == j) return;
+      double tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
     }
   }
 }

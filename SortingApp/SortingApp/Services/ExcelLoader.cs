@@ -1,5 +1,4 @@
 ﻿using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
 using OfficeOpenXml;
 
@@ -36,15 +35,10 @@ namespace SortingApp.Services
             string text = cell.ToString().Trim();
             if (string.IsNullOrWhiteSpace(text)) continue;
 
-            // Парсим число (поддерживаем и . и ,)
-            if (double.TryParse(
-                text.Replace(',', '.'),
-                NumberStyles.Any,
-                CultureInfo.InvariantCulture,
-                out double val))
-            {
+            // Парсим число (поддерживаем и . и ,), NaN/Infinity отклоняем.
+            double val;
+            if (ValidationService.TryParseDouble(text, out val))
               result.Add(val);
-            }
             // Если не число — просто игнорируем
           }
         }

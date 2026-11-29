@@ -1,7 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Drawing;
-using System.Globalization;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -20,6 +20,8 @@ namespace SortingApp.Forms
     private const int ANIMATION_MAX_FRAMES = 500;
     private const int ANIMATION_BASE_DELAY = 205;
     private const int ANIMATION_STEP_DELAY = 20;
+    private const int GRID_ROW_LIMIT = 1000;
+    private const int BOGO_MAX_ELEMENTS = 100;
 
     // ================== Компоненты UI ==================
     private MenuStrip menuStrip;
@@ -47,6 +49,11 @@ namespace SortingApp.Forms
     private List<double> currentData = new List<double>();
     private List<ISortAlgorithm> algorithms;
     private SortVisualizer visualizer;
+
+    // Защита от повторного запуска (Ctrl+R во время расчёта) и от
+    // программной перезагрузки грида, которая не должна менять данные.
+    private bool _isRunning;
+    private bool _syncingGrid;
 
     // ================== Конструктор ==================
     public MainForm()
@@ -139,6 +146,9 @@ namespace SortingApp.Forms
       };
       dataGridViewInput.Columns.Add("Value", "Значение");
       dataGridViewInput.CellValidating += DataGridViewInput_CellValidating;
+      dataGridViewInput.EditingControlShowing += DataGridViewInput_EditingControlShowing;
+      dataGridViewInput.CellValueChanged += DataGridViewInput_CellValueChanged;
+      dataGridViewInput.RowsRemoved += DataGridViewInput_RowsRemoved;
       tabInput.Controls.Add(dataGridViewInput);
       tabControl.TabPages.Add(tabInput);
 
@@ -237,6 +247,8 @@ namespace SortingApp.Forms
         Width = 220,
         Text = DEFAULT_BOGO_LIMIT
       };
+      txtBogoLimit.KeyPress += IntegerTextBox_KeyPress;
+      txtBogoLimit.Validating += BogoLimit_Validating;
       algorithmPanel.Controls.Add(txtBogoLimit);
       y += 28;
 
@@ -257,6 +269,8 @@ namespace SortingApp.Forms
         Width = 220,
         Text = DEFAULT_GENERAL_LIMIT
       };
+      txtGeneralLimit.KeyPress += IntegerTextBox_KeyPress;
+      txtGeneralLimit.Validating += GeneralLimit_Validating;
       algorithmPanel.Controls.Add(txtGeneralLimit);
       y += 28;
 
@@ -267,6 +281,13 @@ namespace SortingApp.Forms
         Top = y,
         Width = 220,
         Checked = false
+      };
+      chkIntegerOnly.CheckedChanged += (s, e) =>
+      {
+        if (!chkIntegerOnly.Checked || currentData.Count == 0) return;
+
+        currentData = currentData.Select(v => Math.Round(v)).ToList();
+        LoadDataToGrid(currentData);
       };
       algorithmPanel.Controls.Add(chkIntegerOnly);
       y += 25;
@@ -300,7 +321,7 @@ namespace SortingApp.Forms
 
       lblAnimationSpeed = new Label
       {
-        Text = "Скорость: 5",
+        Text = "Скорость: 8",
         Left = 10,
         Top = y,
         Width = 220,
@@ -316,7 +337,7 @@ namespace SortingApp.Forms
         Width = 220,
         Minimum = 1,
         Maximum = 10,
-        Value = 5,
+        Value = 8,
         TickFrequency = 1,
         Enabled = false
       };
@@ -325,6 +346,9 @@ namespace SortingApp.Forms
         lblAnimationSpeed.Text = $"Скорость: {trkAnimationSpeed.Value}";
       };
       algorithmPanel.Controls.Add(trkAnimationSpeed);
+
+      // Процесс сортировки виден сразу, без дополнительного включения галочки.
+      chkAnimate.Checked = true;
 
       Controls.Add(algorithmPanel);
 
@@ -421,19 +445,24 @@ namespace SortingApp.Forms
       if (e.ColumnIndex != 0) return;
       if (e.FormattedValue == null) return;
 
-      string value = e.FormattedValue.ToString();
-      if (string.IsNullOrWhiteSpace(value)) return;
+      string value = e.FormattedValue.ToString().Trim();
 
-      string normalized = value.Replace(',', '.');
+      // Пустая ячейка допустима только у новой строки: она просто не добавляется.
+      if (string.IsNullOrWhiteSpace(value))
+      {
+        if (!dataGridViewInput.Rows[e.RowIndex].IsNewRow)
+        {
+          e.Cancel = true;
+          ShowInputError("Ячейка не может быть пустой. Введите число.");
+        }
+        return;
+      }
 
-      if (!double.TryParse(normalized,
-          NumberStyles.Any, CultureInfo.InvariantCulture, out double parsed))
+      double parsed;
+      if (!ValidationService.TryParseDouble(value, out parsed))
       {
         e.Cancel = true;
-        MessageBox.Show(
-            $"Некорректное значение: '{value}'. Введите число.",
-            "Ошибка ввода",
-            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        ShowInputError($"Некорректное значение: '{value}'. Введите число.");
         return;
       }
 
@@ -441,12 +470,126 @@ namespace SortingApp.Forms
           !ValidationService.IsInteger(parsed))
       {
         e.Cancel = true;
-        MessageBox.Show(
+        ShowInputError(
             $"В режиме «Только целые числа» нельзя вводить '{value}'.\n" +
-            "Введите целое число или снимите галочку.",
-            "Ошибка ввода",
-            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            "Введите целое число или снимите галочку.");
       }
+    }
+
+    private void DataGridViewInput_EditingControlShowing(
+        object sender, DataGridViewEditingControlShowingEventArgs e)
+    {
+      if (dataGridViewInput.CurrentCell == null ||
+          dataGridViewInput.CurrentCell.ColumnIndex != 0)
+        return;
+
+      var textBox = e.Control as TextBox;
+      if (textBox == null) return;
+
+      // EditingControl переиспользуется: сначала снимаем старый обработчик.
+      textBox.KeyPress -= NumericCell_KeyPress;
+      textBox.KeyPress += NumericCell_KeyPress;
+    }
+
+    private void NumericCell_KeyPress(object sender, KeyPressEventArgs e)
+    {
+      if (_syncingGrid) return;
+
+      var textBox = sender as TextBox;
+      if (textBox == null) return;
+
+      bool allowDecimal = chkIntegerOnly == null || !chkIntegerOnly.Checked;
+
+      e.Handled = !ValidationService.IsAllowedNumericKey(
+          e.KeyChar,
+          textBox.Text,
+          textBox.SelectionStart,
+          textBox.SelectionLength,
+          allowDecimal);
+    }
+
+    /// <summary>
+    /// Ручной ввод: ячейка грида — это окно в currentData.
+    /// Меняем соответствующий элемент, а не игнорируем ввод, как было раньше.
+    /// </summary>
+    private void DataGridViewInput_CellValueChanged(
+        object sender, DataGridViewCellEventArgs e)
+    {
+      if (_syncingGrid || e.ColumnIndex != 0 || e.RowIndex < 0) return;
+
+      var row = dataGridViewInput.Rows[e.RowIndex];
+      if (row.IsNewRow) return;
+
+      object cellValue = row.Cells[0].Value;
+      string text = cellValue == null ? "" : cellValue.ToString().Trim();
+
+      if (string.IsNullOrWhiteSpace(text))
+      {
+        if (e.RowIndex < currentData.Count)
+          currentData.RemoveAt(e.RowIndex);
+        return;
+      }
+
+      double value;
+      if (!ValidationService.TryParseDouble(text, out value)) return;
+
+      if (chkIntegerOnly != null && chkIntegerOnly.Checked)
+        value = Math.Round(value);
+
+      // В гриде показаны первые GRID_ROW_LIMIT элементов. Всё, что ниже,
+      // считаем новыми элементами, а не заменой скрытой части массива.
+      if (e.RowIndex >= GRID_ROW_LIMIT || e.RowIndex >= currentData.Count)
+        currentData.Add(value);
+      else
+        currentData[e.RowIndex] = value;
+
+      statusLabel.Text = $"Данных: {currentData.Count}";
+    }
+
+    private void DataGridViewInput_RowsRemoved(
+        object sender, DataGridViewRowsRemovedEventArgs e)
+    {
+      if (_syncingGrid) return;
+
+      for (int k = 0; k < e.RowCount; k++)
+      {
+        int index = e.RowIndex + k;
+        if (index >= 0 && index < currentData.Count)
+          currentData.RemoveAt(index);
+      }
+
+      statusLabel.Text = $"Данных: {currentData.Count}";
+    }
+
+    private void IntegerTextBox_KeyPress(object sender, KeyPressEventArgs e)
+    {
+      e.Handled = !ValidationService.IsAllowedIntegerKey(e.KeyChar);
+    }
+
+    private void BogoLimit_Validating(object sender, CancelEventArgs e)
+    {
+      int value;
+      if (!ValidationService.TryParseInt(txtBogoLimit.Text, out value) || value <= 0)
+      {
+        e.Cancel = true;
+        ShowInputError("Лимит BOGO должен быть целым числом больше 0.");
+      }
+    }
+
+    private void GeneralLimit_Validating(object sender, CancelEventArgs e)
+    {
+      int value;
+      if (!ValidationService.TryParseInt(txtGeneralLimit.Text, out value) || value < 0)
+      {
+        e.Cancel = true;
+        ShowInputError("Общий лимит должен быть целым числом ≥ 0 (0 = без лимита).");
+      }
+    }
+
+    private void ShowInputError(string message)
+    {
+      MessageBox.Show(message, "Ошибка ввода",
+          MessageBoxButtons.OK, MessageBoxIcon.Warning);
     }
 
     // ================== Меню: генерация ==================
@@ -603,10 +746,14 @@ namespace SortingApp.Forms
       if (result != DialogResult.Yes) return;
 
       currentData.Clear();
-      dataGridViewInput.Rows.Clear();
+
+      _syncingGrid = true;
+      try { dataGridViewInput.Rows.Clear(); }
+      finally { _syncingGrid = false; }
+
       dataGridViewResults.Rows.Clear();
-      visualizationPanel.Controls.Clear();
-      tabControlSorted.TabPages.Clear();     // ← удаляем все вкладки алгоритмов
+      visualizer.Clear();
+      tabControlSorted.TabPages.Clear();
       lblFastest.Text = "⚡ Самый быстрый: —";
       progressBar.Value = 0;
       statusLabel.Text = "Очищено";
@@ -629,233 +776,297 @@ namespace SortingApp.Forms
     // ============================================================
     private async void RunSorting(object sender, EventArgs e)
     {
-      // 1. Данные
-      if (currentData == null || currentData.Count == 0)
-        currentData = ReadDataFromGrid();
+      if (_isRunning) return;
 
-      if (currentData.Count == 0)
+      _isRunning = true;
+      try
       {
-        MessageBox.Show("Нет данных для сортировки!", "Ошибка",
-            MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        return;
-      }
+        // 1. Данные. Для обычного ручного ввода грид является источником
+        // истины: перечитываем его, если данных не больше лимита строк.
+        // Большие массивы (краш-тест) синхронизируются событиями грида.
+        if (currentData == null || currentData.Count <= GRID_ROW_LIMIT)
+          currentData = ReadDataFromGrid();
 
-      if (chkIntegerOnly.Checked)
-      {
-        currentData = currentData.Select(v => Math.Round(v)).ToList();
-        LoadDataToGrid(currentData);
-      }
-
-      // 2. Алгоритмы
-      var selected = GetSelectedAlgorithms();
-      if (selected.Count == 0)
-      {
-        MessageBox.Show("Выберите хотя бы один алгоритм!", "Ошибка",
-            MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        return;
-      }
-
-      bool ascending = rbAscending.Checked;
-
-      // 3. Лимиты
-      int bogoLimit = 50000;
-      if (!string.IsNullOrWhiteSpace(txtBogoLimit.Text))
-      {
-        if (!int.TryParse(txtBogoLimit.Text, out bogoLimit) || bogoLimit <= 0)
+        if (currentData.Count == 0)
         {
-          MessageBox.Show("Лимит BOGO должен быть > 0!",
+          MessageBox.Show("Нет данных для сортировки!", "Ошибка",
+              MessageBoxButtons.OK, MessageBoxIcon.Warning);
+          return;
+        }
+
+        if (chkIntegerOnly.Checked)
+        {
+          currentData = currentData.Select(v => Math.Round(v)).ToList();
+          LoadDataToGrid(currentData);
+        }
+
+        // 2. Алгоритмы
+        var selected = GetSelectedAlgorithms();
+        if (selected.Count == 0)
+        {
+          MessageBox.Show("Выберите хотя бы один алгоритм!", "Ошибка",
+              MessageBoxButtons.OK, MessageBoxIcon.Warning);
+          return;
+        }
+
+        // BOGO на 50 000 элементах практически не завершается — не вешаем UI.
+        if (currentData.Count > BOGO_MAX_ELEMENTS &&
+            selected.Any(a => a is BogoSort))
+        {
+          MessageBox.Show(
+              $"BOGO отключён для массивов больше {BOGO_MAX_ELEMENTS} элементов: " +
+              "он не успеет завершиться за разумное время.",
+              "Внимание", MessageBoxButtons.OK, MessageBoxIcon.Information);
+          selected = selected.Where(a => !(a is BogoSort)).ToList();
+        }
+
+        if (selected.Count == 0) return;
+
+        bool ascending = rbAscending.Checked;
+
+        // 3. Лимиты (KeyPress уже запретил буквы, Validating ловит вставку)
+        int bogoLimit;
+        if (!ValidationService.TryParseInt(txtBogoLimit.Text, out bogoLimit) ||
+            bogoLimit <= 0)
+        {
+          MessageBox.Show("Лимит BOGO должен быть целым числом больше 0!",
               "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Warning);
           return;
         }
-      }
 
-      int generalLimit = 0;
-      if (!string.IsNullOrWhiteSpace(txtGeneralLimit.Text))
-      {
-        if (!int.TryParse(txtGeneralLimit.Text, out generalLimit) || generalLimit < 0)
+        int generalLimit;
+        if (!ValidationService.TryParseInt(txtGeneralLimit.Text, out generalLimit) ||
+            generalLimit < 0)
         {
-          MessageBox.Show("Общий лимит должен быть ≥ 0!",
+          MessageBox.Show("Общий лимит должен быть целым числом ≥ 0!",
               "Ошибка", MessageBoxButtons.OK, MessageBoxIcon.Warning);
           return;
         }
-      }
 
-      // 4. Визуализатор
-      if (visualizer == null)
-        visualizer = new SortVisualizer(visualizationPanel);
+        // 4. Визуализатор
+        if (visualizer == null)
+          visualizer = new SortVisualizer(visualizationPanel);
 
-      bool animate = chkAnimate.Checked;
-
-      if (animate && currentData.Count > 100)
-      {
-        MessageBox.Show(
-            "Анимация только для массивов ≤ 100 элементов.",
-            "Внимание", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        animate = false;
-      }
-
-      // 5. Блокировка UI
-      ToggleUIEnabled(false);
-      dataGridViewResults.Rows.Clear();
-      visualizationPanel.Controls.Clear();
-      tabControlSorted.TabPages.Clear();     // ← очищаем вкладки перед новым запуском
-      progressBar.Maximum = selected.Count;
-      progressBar.Value = 0;
-
-      var results = new List<SortResult>();
-      var datasets = new List<List<double>>();
-      var names = new List<string>();
-      var colors = new List<Color>();
-      var allSnapshots = new List<List<List<double>>>();
-
-      // ============================================================
-      // ЭТАП 1: последовательная сортировка
-      // ============================================================
-      for (int i = 0; i < selected.Count; i++)
-      {
-        var algorithm = selected[i];
-        statusLabel.Text = $"Выполняется: {algorithm.Name}...";
-        Application.DoEvents();
-
-        var localAlg = algorithm;
-        var localData = new List<double>(currentData);
-        var localAsc = ascending;
-        var localBogoLimit = bogoLimit;
-        var localGeneralLimit = generalLimit;
-        var localAnimate = animate;
-        var localColor = ColorPalette.Get(i);
-
-        List<List<double>> snapshots = null;
-        if (localAnimate)
+        bool animate = chkAnimate.Checked;
+        if (animate && currentData.Count > 100)
         {
-          snapshots = new List<List<double>>();
-          snapshots.Add(new List<double>(localData));
+          MessageBox.Show(
+              "Анимация только для массивов ≤ 100 элементов.",
+              "Внимание", MessageBoxButtons.OK, MessageBoxIcon.Information);
+          animate = false;
         }
 
-        var taskResult = await Task.Run(() =>
+        // 5. Блокировка UI
+        ToggleUIEnabled(false);
+        dataGridViewResults.Rows.Clear();
+        visualizer.Clear();
+        tabControlSorted.TabPages.Clear();
+        progressBar.Maximum = selected.Count;
+        progressBar.Value = 0;
+
+        var results = new List<SortResult>();
+        var allSnapshots = new List<List<List<double>>>();
+
+        // Все списки выровнены по индексу алгоритма (включая неудачные),
+        // чтобы анимация не смешивала кадры разных алгоритмов.
+        var allDatasets = new List<List<double>>();
+        var allNames = new List<string>();
+        var allColors = new List<Color>();
+        var animationIndices = new List<int>();
+
+        // ============================================================
+        // ЭТАП 1: последовательная сортировка
+        // ============================================================
+        for (int i = 0; i < selected.Count; i++)
         {
-          Action<List<double>, int> onIter = (snap, it) =>
+          var algorithm = selected[i];
+          statusLabel.Text = $"Выполняется: {algorithm.Name}...";
+          Application.DoEvents();
+
+          var localAlg = algorithm;
+          var localData = new List<double>(currentData);
+          var localAsc = ascending;
+          var localBogoLimit = bogoLimit;
+          var localGeneralLimit = generalLimit;
+          var localAnimate = animate;
+          var localColor = ColorPalette.Get(i);
+
+          List<List<double>> snapshots = null;
+          int snapshotStep = 1;
+          if (localAnimate)
           {
-            if (localAnimate && snapshots != null)
-              snapshots.Add(new List<double>(snap));
-          };
+            snapshots = new List<List<double>>();
+            snapshots.Add(new List<double>(localData));
 
-          int maxIter;
-          if (localAlg is BogoSort)
-            maxIter = localBogoLimit;
-          else
-            maxIter = localGeneralLimit;
-
-          var swLocal = System.Diagnostics.Stopwatch.StartNew();
-          List<double> sorted = null;
-          int iterCount = 0;
-          Exception captured = null;
-
-          try
-          {
-            var sortResult = localAlg.Sort(
-                localData, localAsc, onIter, maxIter);
-
-            sorted = sortResult.Item1;
-            iterCount = sortResult.Item2;
-          }
-          catch (Exception ex) { captured = ex; }
-
-          swLocal.Stop();
-
-          bool actuallySorted = IsReallySorted(sorted, localAsc);
-
-          string errorMsg = null;
-          if (captured != null) errorMsg = captured.Message;
-          else if (sorted == null) errorMsg = "Алгоритм вернул null";
-          else if (!actuallySorted)
-          {
-            errorMsg = maxIter > 0
-                ? "Массив не отсортирован (лимит исчерпан)"
-                : "Массив не отсортирован";
+            int estimated = localAlg is BogoSort
+                ? localBogoLimit
+                : EstimateIterations(localData.Count, localGeneralLimit);
+            snapshotStep = Math.Max(1, estimated / ANIMATION_MAX_FRAMES);
           }
 
-          var sr = new SortResult
+          var taskResult = await Task.Run(() =>
           {
-            AlgorithmName = localAlg.Name,
-            ElapsedMilliseconds = swLocal.Elapsed.TotalMilliseconds,
-            Iterations = iterCount,
-            ElementCount = localData.Count,
-            Success = captured == null && sorted != null && actuallySorted,
-            ErrorMessage = errorMsg
-          };
+            int lastIteration = 0;
+            Action<List<double>, int> onIter = (snap, it) =>
+            {
+              lastIteration = it;
 
-          return Tuple.Create(sorted, sr, snapshots);
-        });
+              // Прореживаем кадры: 50 000 итераций BOGO не должны
+              // превратиться в 50 000 копий массива в памяти.
+              if (localAnimate && snapshots != null &&
+                  (it == 0 || it % snapshotStep == 0))
+                snapshots.Add(new List<double>(snap));
+            };
 
-        List<double> finalData = taskResult.Item1;
-        SortResult sortResultItem = taskResult.Item2;
-        List<List<double>> snaps = taskResult.Item3;
+            int maxIter;
+            if (localAlg is BogoSort)
+              maxIter = localBogoLimit;
+            else
+              maxIter = localGeneralLimit;
 
-        results.Add(sortResultItem);
-        allSnapshots.Add(snaps);
+            var swLocal = System.Diagnostics.Stopwatch.StartNew();
+            List<double> sorted = null;
+            int iterCount = 0;
+            Exception captured = null;
 
-        if (finalData != null && finalData.Count > 0)
-        {
-          datasets.Add(finalData);
-          names.Add(algorithm.Name);
-          colors.Add(localColor);
+            try
+            {
+              var sortResult = localAlg.Sort(
+                  localData, localAsc, onIter, maxIter);
+
+              sorted = sortResult.Item1;
+              iterCount = sortResult.Item2;
+            }
+            catch (Exception ex) { captured = ex; }
+
+            swLocal.Stop();
+
+            // Гарантированно добавляем финальный кадр.
+            if (localAnimate && snapshots != null && sorted != null &&
+                (lastIteration % snapshotStep != 0))
+              snapshots.Add(new List<double>(sorted));
+
+            bool actuallySorted = IsReallySorted(sorted, localAsc);
+
+            string errorMsg = null;
+            if (captured != null) errorMsg = captured.Message;
+            else if (sorted == null) errorMsg = "Алгоритм вернул null";
+            else if (!actuallySorted)
+            {
+              errorMsg = maxIter > 0
+                  ? "Массив не отсортирован (лимит исчерпан)"
+                  : "Массив не отсортирован";
+            }
+
+            var sr = new SortResult
+            {
+              AlgorithmName = localAlg.Name,
+              ElapsedMilliseconds = swLocal.Elapsed.TotalMilliseconds,
+              Iterations = iterCount,
+              ElementCount = localData.Count,
+              Success = captured == null && sorted != null && actuallySorted,
+              ErrorMessage = errorMsg
+            };
+
+            return Tuple.Create(sorted, sr, snapshots);
+          });
+
+          List<double> finalData = taskResult.Item1;
+          SortResult sortResultItem = taskResult.Item2;
+          List<List<double>> snaps = taskResult.Item3;
+
+          results.Add(sortResultItem);
+          allSnapshots.Add(snaps);
+          allDatasets.Add(finalData);
+          allNames.Add(algorithm.Name);
+          allColors.Add(localColor);
+
+          if (sortResultItem.Success && snaps != null && snaps.Count > 0 &&
+              finalData != null && finalData.Count > 0)
+            animationIndices.Add(i);
+
+          AddSortedArrayTab(
+              algorithm.Name,
+              finalData,
+              sortResultItem.Success,
+              sortResultItem.Iterations,
+              sortResultItem.ElapsedMilliseconds);
+
+          AddResultRow(sortResultItem);
+          progressBar.Value = i + 1;
+          Application.DoEvents();
         }
 
-        // ========================================================
-        // НОВОЕ: создаём вкладку с отсортированным массивом
-        // для КАЖДОГО алгоритма
-        // ========================================================
-        AddSortedArrayTab(
-            algorithm.Name,
-            finalData,
-            sortResultItem.Success,
-            sortResultItem.Iterations,
-            sortResultItem.ElapsedMilliseconds);
+        // Переключаемся на вкладку с отсортированными массивами
+        tabControl.SelectedIndex = 1;
 
-        AddResultRow(sortResultItem);
-        progressBar.Value = i + 1;
-        Application.DoEvents();
+        // ============================================================
+        // ЭТАП 2: визуализация
+        // ============================================================
+        if (animate && animationIndices.Count > 0)
+        {
+          await PlayParallelAnimation(
+              allSnapshots, allDatasets, allNames, allColors, animationIndices);
+        }
+        else
+        {
+          var chartDatasets = new List<List<double>>();
+          var chartNames = new List<string>();
+          var chartColors = new List<Color>();
+
+          for (int i = 0; i < results.Count; i++)
+          {
+            if (results[i].Success && allDatasets[i] != null)
+            {
+              chartDatasets.Add(allDatasets[i]);
+              chartNames.Add(allNames[i]);
+              chartColors.Add(allColors[i]);
+            }
+          }
+
+          if (chartDatasets.Count > 0)
+            visualizer.DrawMultiple(chartDatasets, chartNames, chartColors);
+        }
+
+        // ============================================================
+        // Самый быстрый
+        // ============================================================
+        var successResults = results.Where(r => r.Success).ToList();
+        if (successResults.Count > 0)
+        {
+          var fastest = successResults
+              .OrderBy(r => r.ElapsedMilliseconds).First();
+
+          lblFastest.Text =
+              $"⚡ Самый быстрый: {fastest.AlgorithmName} " +
+              $"({fastest.ElapsedMilliseconds:F2} мс)";
+        }
+        else
+        {
+          lblFastest.Text = "⚡ Самый быстрый: —";
+        }
+
+        statusLabel.Text =
+            $"Готово. Отсортировано: {results.Count(r => r.Success)} из {results.Count} " +
+            $"({currentData.Count} элементов)";
       }
-
-      // Переключаемся на вкладку с отсортированными массивами
-      tabControl.SelectedIndex = 1;
-
-      // ============================================================
-      // ЭТАП 2: визуализация
-      // ============================================================
-      if (animate && allSnapshots.Count > 0 && names.Count > 0)
+      finally
       {
-        await PlayParallelAnimation(allSnapshots, names, colors, datasets);
+        _isRunning = false;
+        ToggleUIEnabled(true);
       }
-      else
-      {
-        if (datasets.Count > 0)
-          visualizer.DrawMultiple(datasets, names, colors);
-      }
+    }
 
-      // ============================================================
-      // Самый быстрый
-      // ============================================================
-      var successResults = results.Where(r => r.Success).ToList();
-      if (successResults.Count > 0)
-      {
-        var fastest = successResults
-            .OrderBy(r => r.ElapsedMilliseconds).First();
+    private static int EstimateIterations(int count, int limit)
+    {
+      if (limit > 0) return limit;
 
-        lblFastest.Text =
-            $"⚡ Самый быстрый: {fastest.AlgorithmName} " +
-            $"({fastest.ElapsedMilliseconds:F2} мс)";
-      }
-      else
-      {
-        lblFastest.Text = "⚡ Самый быстрый: —";
-      }
-
-      ToggleUIEnabled(true);
-      statusLabel.Text =
-          $"Готово. Отсортировано: {results.Count(r => r.Success)} из {results.Count} " +
-          $"({currentData.Count} элементов)";
+      // Грубая верхняя оценка для прореживания кадров анимации.
+      long estimate = (long)count * count;
+      if (estimate < 1) estimate = 1;
+      if (estimate > ANIMATION_MAX_FRAMES * 1000L)
+        estimate = ANIMATION_MAX_FRAMES * 1000L;
+      return (int)estimate;
     }
 
     // ============================================================
@@ -948,39 +1159,35 @@ namespace SortingApp.Forms
     // ============================================================
     private async Task PlayParallelAnimation(
         List<List<List<double>>> allSnapshots,
-        List<string> names,
-        List<Color> colors,
-        List<List<double>> finalDatasets)
+        List<List<double>> allDatasets,
+        List<string> allNames,
+        List<Color> allColors,
+        List<int> algorithmIndices)
     {
-      int n = allSnapshots.Count;
-      if (n == 0 || names.Count == 0) return;
+      if (algorithmIndices == null || algorithmIndices.Count == 0) return;
 
-      var validIndices = new List<int>();
-      for (int i = 0; i < n; i++)
-      {
-        if (i < names.Count &&
-            allSnapshots[i] != null &&
-            allSnapshots[i].Count > 0)
-        {
-          validIndices.Add(i);
-        }
-      }
-
-      if (validIndices.Count == 0) return;
-
-      int m = validIndices.Count;
+      int m = algorithmIndices.Count;
 
       var vSnapshots = new List<List<List<double>>>(m);
       var vNames = new List<string>(m);
       var vColors = new List<Color>(m);
+      var vFinal = new List<List<double>>(m);
 
-      for (int k = 0; k < m; k++)
+      foreach (int idx in algorithmIndices)
       {
-        int idx = validIndices[k];
+        if (idx >= allSnapshots.Count || allSnapshots[idx] == null ||
+            allSnapshots[idx].Count == 0 || idx >= allDatasets.Count ||
+            allDatasets[idx] == null)
+          continue;
+
         vSnapshots.Add(allSnapshots[idx]);
-        vNames.Add(names[idx]);
-        vColors.Add(colors[idx]);
+        vNames.Add(allNames[idx]);
+        vColors.Add(allColors[idx]);
+        vFinal.Add(allDatasets[idx]);
       }
+
+      m = vSnapshots.Count;
+      if (m == 0) return;
 
       int maxFrames = 0;
       for (int i = 0; i < m; i++)
@@ -1004,10 +1211,10 @@ namespace SortingApp.Forms
         finished.Add(false);
       }
 
-      int globalTotalSteps = ANIMATION_MAX_FRAMES;
-      if (maxFrames < ANIMATION_MAX_FRAMES) globalTotalSteps = maxFrames;
+      int globalTotalSteps = Math.Min(ANIMATION_MAX_FRAMES, maxFrames);
 
-      int baseDelay = ANIMATION_BASE_DELAY - trkAnimationSpeed.Value * ANIMATION_STEP_DELAY;
+      int baseDelay = ANIMATION_BASE_DELAY -
+                      trkAnimationSpeed.Value * ANIMATION_STEP_DELAY;
       if (baseDelay < 5) baseDelay = 5;
 
       for (int step = 0; step < globalTotalSteps; step++)
@@ -1041,25 +1248,18 @@ namespace SortingApp.Forms
             currentIndices, totalFrames,
             vColors, finished);
 
-        statusLabel.Text =
-            $"Анимация: кадр {step + 1}/{globalTotalSteps}";
+        statusLabel.Text = $"Анимация: кадр {step + 1}/{globalTotalSteps}";
 
         await Task.Delay(baseDelay);
 
         if (allDone) break;
       }
 
+      // Финальный кадр строго из результата соответствующего алгоритма.
       for (int k = 0; k < m; k++)
       {
-        int idx = validIndices[k];
         finished[k] = true;
-
-        if (finalDatasets != null && finalDatasets.Count > k)
-          currentFrames[k] = new List<double>(finalDatasets[k]);
-        else if (vSnapshots[k].Count > 0)
-          currentFrames[k] = new List<double>(
-              vSnapshots[k][vSnapshots[k].Count - 1]);
-
+        currentFrames[k] = new List<double>(vFinal[k]);
         currentIndices[k] = totalFrames[k];
       }
 
@@ -1085,9 +1285,8 @@ namespace SortingApp.Forms
         string text = cell.ToString().Trim();
         if (string.IsNullOrWhiteSpace(text)) continue;
 
-        string normalized = text.Replace(',', '.');
-        if (double.TryParse(normalized,
-            NumberStyles.Any, CultureInfo.InvariantCulture, out double value))
+        double value;
+        if (ValidationService.TryParseDouble(text, out value))
           result.Add(value);
       }
 
@@ -1096,20 +1295,22 @@ namespace SortingApp.Forms
 
     private void LoadDataToGrid(List<double> data)
     {
-      dataGridViewInput.Rows.Clear();
-
-      if (data.Count > 1000)
+      _syncingGrid = true;
+      try
       {
-        int show = Math.Min(1000, data.Count);
+        dataGridViewInput.Rows.Clear();
+
+        int show = Math.Min(data.Count, GRID_ROW_LIMIT);
         for (int i = 0; i < show; i++)
           dataGridViewInput.Rows.Add(data[i]);
 
-        statusLabel.Text = $"Показано {show} из {data.Count} элементов";
+        statusLabel.Text = data.Count > GRID_ROW_LIMIT
+            ? $"Показано {show} из {data.Count} элементов"
+            : $"Данных: {data.Count}";
       }
-      else
+      finally
       {
-        foreach (var v in data)
-          dataGridViewInput.Rows.Add(v);
+        _syncingGrid = false;
       }
     }
 

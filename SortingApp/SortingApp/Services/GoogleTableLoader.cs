@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Net.Http;
 using System.Threading.Tasks;
 
@@ -31,14 +30,9 @@ namespace SortingApp.Services
           foreach (var part in parts)
           {
             string cleaned = part.Trim().Replace("\"", "");
-            if (double.TryParse(
-                cleaned,
-                NumberStyles.Any,
-                CultureInfo.InvariantCulture,
-                out double val))
-            {
+            double val;
+            if (ValidationService.TryParseDouble(cleaned, out val))
               result.Add(val);
-            }
           }
         }
       }
