@@ -148,8 +148,16 @@ namespace SortingApp.Visualization
             foreach (Control control in _panel.Controls)
             {
                 var picture = control as PictureBox;
-                if (picture != null && picture.Image != null)
-                    picture.Image.Dispose();
+                if (picture == null) continue;
+
+                // Сначала отсоединяем изображение от PictureBox, иначе
+                // Controls.Clear() попытается освободить его второй раз
+                // и выбросит ArgumentException.
+                Image image = picture.Image;
+                picture.Image = null;
+
+                if (image != null)
+                    image.Dispose();
             }
 
             _panel.Controls.Clear();

@@ -164,6 +164,14 @@ namespace SortingApp.Forms
         Height = 23
       };
       txtManualInput.KeyPress += ManualInput_KeyPress;
+      txtManualInput.KeyDown += (s, e) =>
+      {
+        if (e.KeyCode == Keys.Enter)
+        {
+          LoadManualInput(s, e);
+          e.SuppressKeyPress = true;
+        }
+      };
 
       var btnManual = new Button
       {
